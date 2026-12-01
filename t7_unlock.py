@@ -172,6 +172,12 @@ class Libusb:
     def identity(self, dev, desc):
         info = dict(device=self.address(dev), idVendor=f'{desc.vendor:04x}',
                     idProduct=f'{desc.product:04x}', product='', serial='')
+        speed_api = getattr(getattr(self, 'lib', None), 'libusb_get_device_speed', None)
+        if speed_api is not None:
+            speed_api.restype, speed_api.argtypes = C.c_int, [C.c_void_p]
+            info['connection'] = {1: '1.5 Mb/s', 2: '12 Mb/s',
+                                  3: '480 Mb/s', 4: '5 Gb/s',
+                                  5: '10 Gb/s'}.get(speed_api(dev), 'Unknown')
         handle = C.c_void_p()
         rc = self.open(dev, C.byref(handle))
         if rc < 0:
@@ -223,21 +229,37 @@ def make_cbw(cdb, tag, size, reading):
 
 
 def parse_csw(raw, tag, size, transferred):
+    # Report only transport framing, never the data stage (which may carry a
+    # password, challenge, or TCG authentication packet).
+    context = f'expected_tag={tag:#010x}, requested={size}, transferred={transferred}'
     if len(raw) != 13:
-        raise UsbError('Invalid BOT CSW length; command outcome is unknown.')
+        raise UsbError(f'Invalid BOT CSW length: received={len(raw)}, expected=13; {context}. '
+                       'Command outcome is unknown; command was not resent.')
     signature, response_tag, residue, status = struct.unpack('<4sIIB', raw)
-    if signature != b'USBS' or response_tag != tag or residue > size or status > 2:
-        raise UsbError('Invalid BOT CSW signature, tag, residue, or status; command outcome is unknown.')
+    problems = []
+    if signature != b'USBS':
+        problems.append(f'signature={signature.hex()} (expected 55534253)')
+    if response_tag != tag:
+        problems.append(f'tag={response_tag:#010x}')
+    if residue > size:
+        problems.append(f'residue={residue} exceeds requested length')
+    if status > 2:
+        problems.append(f'status={status} (expected 0, 1, or 2)')
+    if problems:
+        raise UsbError('Invalid BOT CSW: ' + ', '.join(problems) +
+                       f'; {context}. Command outcome is unknown; command was not resent.')
     if status == 2:
-        raise UsbError('BOT phase error. Reconnect the device. The command was not resent.')
+        raise UsbError(f'BOT phase error; {context}, residue={residue}. '
+                       'Reconnect the device. The command was not resent.')
     if not 0 <= transferred <= size:
         raise UsbError('BOT returned an invalid transfer length.')
     if status == 0 and size - residue != transferred:
-        raise UsbError('BOT transfer length does not match CSW residue; command outcome is unknown.')
+        raise UsbError(f'BOT transfer length does not match CSW residue={residue}; {context}. '
+                       'Command outcome is unknown; command was not resent.')
     return status
 
 
-def ensure_usb_capture_safe(device):
+def ensure_usb_capture_safe(device, identity=None):
     """Fail closed before detaching storage drivers; never unmount automatically."""
     if sys.platform == 'linux':
         _, bus, address = device.split(':')
@@ -267,24 +289,63 @@ def ensure_usb_capture_safe(device):
         if not associated:
             raise ProtocolError('No associated block devices found; refusing capture until storage enumeration completes.')
     elif sys.platform == 'darwin':
-        # Conservative scope: diskutil does not reliably map USB addresses to every
-        # APFS volume. Refuse mounted external volumes rather than guess ownership.
+        # Resolve the USB device to its own BSD disks before checking mounts. The
+        # previous global external-disk check rejected unrelated drives (and the
+        # locked drive's harmless T7_Setup volume) and made status unusable.
         def diskutil(*args):
+            command = ['/usr/sbin/diskutil', *args]
             try:
-                return plistlib.loads(subprocess.run(['/usr/sbin/diskutil', *args],
-                    check=True, capture_output=True, timeout=10).stdout)
-            except (OSError, ValueError, subprocess.SubprocessError) as e:
-                raise ProtocolError('Cannot establish external-volume usage; refusing USB capture.') from e
-        external = diskutil('list', '-plist', 'external')
-        names = external.get('AllDisks')
-        if not isinstance(names, list):
-            raise ProtocolError('Cannot enumerate external volumes safely; refusing USB capture.')
+                result = plist_output(command)
+            except ProtocolError as e:
+                raise ProtocolError(f'Cannot establish external-volume usage; refusing USB capture. '
+                                    f'Command: {" ".join(command)}. Details: {e}') from e
+            if not isinstance(result, dict):
+                raise ProtocolError(f'Cannot establish external-volume usage; refusing USB capture. '
+                                    f'Command: {" ".join(command)}. Expected a plist dictionary.')
+            if result.get('Error') or result.get('ErrorMessage'):
+                detail = json.dumps({k: result[k] for k in ('Error', 'ErrorMessage') if k in result},
+                                    ensure_ascii=True)
+                raise ProtocolError(f'Cannot establish external-volume usage; refusing USB capture. '
+                                    f'Command: {" ".join(command)}. Details: {detail}')
+            return result
+        if identity is None:
+            candidates = [item for item in libusb_list_devices() if item.get('device') == device]
+            if len(candidates) != 1:
+                raise ProtocolError('Cannot identify the USB device for capture safety; refusing USB capture.')
+            identity = candidates[0]
+        try:
+            names = mac_usb_disk_names(identity)
+        except (OSError, ValueError, ProtocolError) as e:
+            raise ProtocolError(f'Cannot map the USB device to macOS disks; refusing USB capture. Details: {e}') from e
+        if not names:
+            # A locked disk may briefly have no BSD node while re-enumerating.
+            raise ProtocolError('No macOS disks are associated with this USB device; refusing USB capture.')
+        listing = diskutil('list', '-plist')
+        targets = set(names)
+        def collect_parts(node):
+            name = node.get('DeviceIdentifier', '')
+            if not re.fullmatch(r'disk\d+(?:s\d+)*', name):
+                raise ProtocolError('Invalid disk identifier; refusing USB capture.')
+            targets.add(name)
+            for child in node.get('Partitions', []):
+                collect_parts(child)
+        disks = {node.get('DeviceIdentifier'): node for node in listing.get('AllDisksAndPartitions', [])}
         for name in names:
+            if name not in disks:
+                raise ProtocolError(f'Target {name} disappeared from diskutil; refusing USB capture.')
+            collect_parts(disks[name])
+        for name in sorted(targets):
             info = diskutil('info', '-plist', name)
-            if info.get('Mounted') or info.get('MountPoint'):
-                raise ProtocolError(f'USB capture refused: external volume {name} is mounted. Unmount external volumes first.')
+            mounted = info.get('Mounted') or info.get('MountPoint')
+            volume = str(info.get('VolumeName') or '')
+            # macOS exposes the read-only installer partition while the data
+            # partition is locked. It is safe to leave this partition mounted;
+            # the capture concerns the USB interface, not its filesystem.
+            setup_volume = volume.casefold() in {'t7_setup', 'samsung portable ssd'}
+            if mounted and not setup_volume:
+                raise ProtocolError(f'USB capture refused: volume {name} is mounted. Unmount this drive first.')
             if info.get('APFSContainerReference') or info.get('Content') == 'Apple_APFS':
-                raise ProtocolError('External APFS storage is present; USB capture is refused because synthesized-volume ownership is not verified. Use SG_IO on Linux.')
+                raise ProtocolError('External APFS storage is present on the target; USB capture is refused because synthesized-volume ownership is not verified. Use SG_IO on Linux.')
     else:
         raise ProtocolError('USB capture is supported only on Linux and macOS.')
 
@@ -317,7 +378,7 @@ class UsbScsi:
                         number, alternate, self.ep_in, self.ep_out = select_bot(config.contents)
                     finally:
                         self.usb.free_config_descriptor(config)
-                    ensure_usb_capture_safe(device)
+                    ensure_usb_capture_safe(device, self.identity)
                     # Read GET_INTERFACE before detaching the kernel driver. If the
                     # OS denies this request, fail before changing device ownership.
                     previous = C.c_ubyte()
@@ -333,9 +394,7 @@ class UsbScsi:
                         self.usb.check(rc, 'Enable automatic kernel driver restoration')
                     self.usb.check(self.usb.claim_interface(self.handle, number), 'Claim USB storage interface')
                     self.interface = number
-                    if alternate != self.original_alternate:
-                        self.alternate_changed = True
-                        self.usb.check(self.usb.set_interface_alt_setting(self.handle, number, alternate), 'Select BOT interface')
+                    self.activate_bot(alternate)
                     found = True
                     break
             if not found:
@@ -343,6 +402,43 @@ class UsbScsi:
         except BaseException:
             self.close()
             raise
+
+    def activate_bot(self, alternate):
+        # Claim/capture may reconfigure the device on Darwin. Never infer the
+        # post-claim mode from GET_INTERFACE taken while the OS owned it.
+        # Explicit selection establishes the mode; BOT state is reset below.
+        self.alternate_changed = True  # Restore the saved mode on all failures.
+        self.usb.check(self.usb.set_interface_alt_setting(self.handle, self.interface, alternate),
+                       'Select BOT interface after capture')
+        current = C.c_ubyte()
+        rc = self.usb.control_transfer(self.handle, 0x81, 10, 0, self.interface,
+                                       C.byref(current), 1, 5000)
+        self.usb.check(rc, 'Verify BOT alternate setting after capture')
+        if rc != 1 or current.value != alternate:
+            raise UsbError(f'BOT alternate setting was not confirmed after capture: '
+                           f'expected={alternate}, received={current.value if rc == 1 else "unavailable"}. '
+                           'No SCSI command was sent.')
+        self.bot_alternate = alternate
+        self.alternate_changed = alternate != self.original_alternate
+        self.initialize_bot_transport()
+
+    def initialize_bot_transport(self):
+        """Establish BOT framing after capture, before any SCSI command.
+
+        SET_INTERFACE/GET_INTERFACE establish the alternate, not the BOT state
+        machine. Use the MSC BOT reset-recovery sequence to discard an abandoned
+        data/status stage left by the previous owner. This is an interface-class
+        reset, not libusb_reset_device; it never replays a SCSI command.
+        """
+        rc = self.usb.control_transfer(self.handle, 0x21, 0xff, 0, self.interface,
+                                       None, 0, 5000)
+        self.usb.check(rc, 'Initialize BOT state (Mass Storage Reset)')
+        if rc != 0:
+            raise UsbError('Unexpected BOT reset response. No SCSI command was sent.')
+        # BOT reset recovery requires clearing both endpoint halts, IN then OUT,
+        # even when no stall has been reported by this process.
+        self.usb.check(self.usb.clear_halt(self.handle, self.ep_in), 'Initialize BOT IN endpoint')
+        self.usb.check(self.usb.clear_halt(self.handle, self.ep_out), 'Initialize BOT OUT endpoint')
 
     def close(self):
         if self.handle:
@@ -407,7 +503,14 @@ class UsbScsi:
             self.usb.check(self.usb.clear_halt(self.handle, self.ep_in), 'Clear status endpoint stall')
             rc, _, csw = self._bulk(self.ep_in, size=13)
         self.usb.check(rc, 'Receive BOT CSW')
-        status = parse_csw(csw, self.tag, n, transferred)
+        try:
+            status = parse_csw(csw, self.tag, n, transferred)
+        except UsbError as e:
+            direction = 'OUT' if data is not None else 'IN' if size else 'none'
+            raise UsbError(f'SCSI opcode=0x{cdb[0]:02x}, direction={direction}, '
+                           f'interface={getattr(self, "interface", "unknown")}, '
+                           f'bot_alternate={getattr(self, "bot_alternate", "unknown")}, '
+                           f'ep_in=0x{self.ep_in:02x}, ep_out=0x{self.ep_out:02x}: {e}') from e
         if status:
             # No password retry. REQUEST SENSE only queries the failed command.
             sense = b''
@@ -519,6 +622,8 @@ def linux_usb_devices(root=Path('/sys/bus/usb/devices')):
             if read('idVendor').lower() != '04e8':
                 continue
             info = {k: read(k) for k in ('idVendor', 'idProduct', 'product', 'serial')}
+            speed = read('speed')
+            info['connection'] = usb_speed_label(speed)
             address = f"usb:{int(read('busnum'))}:{int(read('devnum'))}"
             result.append(dict(info, device=address, usb_device=address))
         except (OSError, ValueError):
@@ -542,7 +647,12 @@ def linux_list_devices():
             continue
     # Use a USB address only for drives without a usable sg node. Keep enumeration
     # independent of libusb installation, and defer dependency checks until open.
-    result.extend(info for info in linux_usb_devices() if info['device'] not in covered)
+    usb_devices = linux_usb_devices()
+    for item in result:
+        match = next((usb for usb in usb_devices if usb['device'] == item.get('usb_device')), None)
+        if match and match.get('connection'):
+            item['connection'] = match['connection']
+    result.extend(info for info in usb_devices if info['device'] not in covered)
     return result
 
 
@@ -959,6 +1069,60 @@ def wait_for_unlocked_device(identity, protocol, timeout=10):
                               'Run list and status again. No password was retried.')
 
 
+TCG_FEATURE_NAMES = {
+    '0001': 'TPer (Trusted Peripheral)',
+    '0002': 'Locking (locking capabilities)',
+    '0003': 'Geometry (block geometry)',
+    '0100': 'Enterprise SSC',
+    '0200': 'Opal SSC 1.0',
+    '0201': 'Single User Mode',
+    '0202': 'DataStore (data tables)',
+    '0203': 'Opal SSC 2.0',
+    '0301': 'Opalite SSC',
+    '0302': 'Pyrite SSC 1.0',
+    '0303': 'Pyrite SSC 2.0',
+    '0304': 'Ruby SSC',
+    '0402': 'Block SID Authentication',
+}
+
+
+def print_device_status(info):
+    """Present security state without changing the protocol result used by callers."""
+    def safe(value):
+        return json.dumps(str(value), ensure_ascii=False)[1:-1]
+
+    def row(label, value):
+        print(f'  {label:<20} {safe(value)}')
+
+    def boolean(key):
+        value = info.get(key)
+        return 'Yes' if value is True else 'No' if value is False else 'Unknown'
+
+    print('Device information:')
+    for label, key in (('Address', 'device'), ('Product', 'product'),
+                       ('Model', 'model'), ('Serial', 'serial')):
+        row(label, info.get(key) or 'Unknown')
+    row('USB VID:PID', f'{info.get("idVendor", "????")}:{info.get("idProduct", "????")}')
+    print('Security status:')
+    row('Protocol', str(info.get('protocol', 'unknown')).upper())
+    if 'locking_supported' in info:
+        row('Locking supported', boolean('locking_supported'))
+    row('Password protection', 'Enabled' if info.get('locking_enabled') is True else
+        'Disabled' if info.get('locking_enabled') is False else 'Unknown')
+    row('State', 'Locked' if info.get('locked') is True else
+        'Unlocked' if info.get('locked') is False else 'Unknown')
+    if 'comid' in info:
+        row('ComID', f'{info["comid"]} (0x{info["comid"]:04x})')
+    if 'mode' in info:
+        row('Legacy mode', info['mode'])
+    if 'challenge_response' in info:
+        row('Challenge-response', boolean('challenge_response'))
+    if 'features' in info:
+        print('TCG features (advertised capabilities):')
+        for code in info['features']:
+            print(f'  0x{safe(code)}  {TCG_FEATURE_NAMES.get(code, "Unknown feature")}')
+
+
 def inspect_device(device, protocol='auto', *, unlock=False):
     """Own the transport, then verify any replacement connection after closing it."""
     identity = usb_identity(device) if sys.platform == 'linux' and not device.startswith('usb:') else None
@@ -971,8 +1135,11 @@ def inspect_device(device, protocol='auto', *, unlock=False):
     try:
         if identity is None:
             identity = scsi.identity
-        info = probe_device(scsi, identity, protocol)
-        print(json.dumps(info, ensure_ascii=False, indent=2))
+        try:
+            info = probe_device(scsi, identity, protocol)
+        except (OSError, ProtocolError) as e:
+            raise ProtocolError(f'Device probe failed before password entry/authentication: {e}') from e
+        print_device_status(info)
         if unlock:
             if not info['locked']:
                 report_unlock_skipped(info)
@@ -989,14 +1156,24 @@ def inspect_device(device, protocol='auto', *, unlock=False):
     return info
 
 
-def select_device(devices=None):
+def resolve_serial(serial, devices=None):
+    """Resolve an exact serial to one current address; never choose a duplicate."""
+    candidates = list_devices() if devices is None else devices
+    matches = [item for item in candidates if item.get('serial') == serial]
+    if len(matches) != 1:
+        raise ProtocolError(f'Expected one device with serial {json.dumps(serial)}; found {len(matches)}. '
+                            'Run list to check connected devices.')
+    return matches[0]['device']
+
+
+def select_device(devices=None, *, prefer_serial=False):
     """Ask the user to choose a device; never select one implicitly."""
     candidates = list_devices() if devices is None else devices
     if not candidates:
         raise ProtocolError('No Samsung USB devices found. Connect the drive and retry; on Linux, check USB passthrough and sysfs access.')
     if not sys.stdin.isatty():
         addresses = ', '.join(item['device'] for item in candidates)
-        raise ProtocolError(f'Not an interactive terminal. Specify --device or --all. Candidates: {addresses}')
+        raise ProtocolError(f'Not an interactive terminal. Specify --serial, --device or --all. Candidates: {addresses}')
     print('Select a device:', file=sys.stderr)
     for index, item in enumerate(candidates, 1):
         product = item.get('product') or 'Unknown model'
@@ -1016,7 +1193,10 @@ def select_device(devices=None):
         if answer.isascii() and answer.isdigit() and len(answer) <= len(str(len(candidates))):
             index = int(answer)
             if 1 <= index <= len(candidates):
-                return candidates[index - 1]['device']
+                selected = candidates[index - 1]
+                if prefer_serial and selected.get('serial'):
+                    return resolve_serial(selected['serial'])
+                return selected['device']
         print('Invalid selection. Try again.', file=sys.stderr)
 
 
@@ -1028,7 +1208,24 @@ def system_output(command):
         raise ProtocolError(f'Required system tool is missing: {command[0]}. '
                             'On Linux, install util-linux for lsblk.') from e
     except (OSError, subprocess.SubprocessError) as e:
-        raise ProtocolError(f'Could not read disk metadata using {command[0]}.') from e
+        detail = ''
+        if isinstance(e, subprocess.CalledProcessError):
+            stderr = (e.stderr or b'').decode('utf-8', 'replace').strip()
+            detail = f' Exit code {e.returncode}; stderr={stderr[:500]!r}.'
+            # diskutil commonly reports failures on stdout as a plist, leaving
+            # stderr empty. Extract only error fields, not the full disk report.
+            if command[0] == '/usr/sbin/diskutil' and e.stdout:
+                try:
+                    report = plistlib.loads(e.stdout)
+                    if isinstance(report, dict):
+                        errors = {k: report[k] for k in ('Error', 'ErrorMessage') if k in report}
+                        if errors:
+                            detail += ' ' + json.dumps(errors, ensure_ascii=True)
+                except (ValueError, plistlib.InvalidFileException):
+                    detail += f' stdout={e.stdout[:500]!r}.'
+        else:
+            detail = f' {e}'
+        raise ProtocolError(f'Could not read disk metadata using {command[0]}.{detail}') from e
 
 
 def linux_disk_names(device, usb_root=Path('/sys/bus/usb/devices'),
@@ -1054,12 +1251,12 @@ def linux_disk_names(device, usb_root=Path('/sys/bus/usb/devices'),
                   if not (node / 'partition').exists() and target in node.resolve().parents)
 
 
-def linux_storage_info(device):
+def linux_storage_info(device, *, include_mounts=True):
     names = linux_disk_names(device)
     if not names:
         return {'disks': [], 'note': 'No associated block disks are currently visible to the OS.'}
     raw = system_output(['lsblk', '--json', '--bytes', '--tree', '--output',
-                         'NAME,PATH,TYPE,SIZE,FSTYPE,LABEL,MOUNTPOINTS',
+                         'NAME,PATH,TYPE,SIZE,FSTYPE,LABEL' + (',MOUNTPOINTS' if include_mounts else ''),
                          *('/dev/' + name for name in names)])
     try:
         data = json.loads(raw)
@@ -1084,8 +1281,8 @@ def plist_output(command):
         raise ProtocolError(f'Invalid plist returned by {command[0]}.') from e
 
 
-def mac_disk_names(registry, identity):
-    """Match a unique USB registry node by serial before collecting BSD disks."""
+def mac_usb_node(registry, identity):
+    """Match one USB subtree by serial and VID/PID."""
     serial = identity.get('serial')
     if not serial:
         raise ProtocolError('A USB serial number is required to map macOS disk metadata safely.')
@@ -1094,14 +1291,23 @@ def mac_disk_names(registry, identity):
         for node in nodes:
             if not isinstance(node, dict):
                 continue
-            if (node.get('USB Serial Number') == serial
+            registry_serial = node.get('USB Serial Number', '')
+            if isinstance(registry_serial, bytes):
+                registry_serial = registry_serial.decode('utf-8', 'replace')
+            if (str(registry_serial).strip(' \x00') == serial.strip(' \x00')
                     and node.get('idVendor') == int(identity['idVendor'], 16)
                     and node.get('idProduct') == int(identity['idProduct'], 16)):
                 matches.append(node)
+                continue  # Some drivers repeat USB identity on descendant nodes.
             walk(node.get('IORegistryEntryChildren', []))
     walk(registry)
     if len(matches) != 1:
-        raise ProtocolError('Cannot uniquely map this USB serial number to macOS disks.')
+        raise ProtocolError(f'Expected one USB registry node for the selected serial/VID/PID; found {len(matches)}.')
+    return matches[0]
+
+
+def mac_disk_names(registry, identity):
+    target = mac_usb_node(registry, identity)
     names = set()
     def collect(node):
         name = node.get('BSD Name', '')
@@ -1109,16 +1315,35 @@ def mac_disk_names(registry, identity):
             names.add(name)
         for child in node.get('IORegistryEntryChildren', []):
             collect(child)
-    collect(matches[0])
+    collect(target)
     return sorted(names)
 
 
-def mac_storage_info(device):
-    identities = [item for item in libusb_list_devices() if item['device'] == device]
+
+def mac_usb_disk_names(identity):
+    """Read USB subtrees instead of serializing the entire IOService registry.
+
+    IOUSBHostDevice is used by current macOS; IOUSBDevice covers older drivers.
+    -r retains descendants, including the IOMedia nodes with BSD disk names.
+    """
+    failures = []
+    for usb_class in ('IOUSBHostDevice', 'IOUSBDevice'):
+        try:
+            registry = plist_output(['/usr/sbin/ioreg', '-a', '-l', '-r', '-c', usb_class])
+            names = mac_disk_names(registry, identity)
+            if names:
+                return names
+            failures.append(f'{usb_class}: matched USB device has no BSD disk descendants')
+        except (OSError, ValueError, ProtocolError) as e:
+            failures.append(f'{usb_class}: {e}')
+    raise ProtocolError('USB registry lookup failed. ' + '; '.join(failures))
+
+
+def mac_storage_info(device, identity=None):
+    identities = [identity] if identity is not None else [item for item in libusb_list_devices() if item['device'] == device]
     if len(identities) != 1:
         raise ProtocolError('USB device address changed; run list again.')
-    registry = plist_output(['/usr/sbin/ioreg', '-a', '-l', '-p', 'IOService'])
-    names = mac_disk_names(registry, identities[0])
+    names = mac_usb_disk_names(identities[0])
     if not names:
         return {'disks': [], 'note': 'No associated block disks are currently visible to the OS.'}
     listing = plist_output(['/usr/sbin/diskutil', 'list', '-plist'])
@@ -1206,10 +1431,20 @@ def print_storage_info(device):
 
 def show_status(device=None, protocol='auto'):
     """Report all candidates by default; isolate per-device failures."""
-    devices = [{'device': device}] if device else list_devices()
+    if device:
+        try:
+            matches = [item for item in list_devices() if item['device'] == device]
+        except (OSError, ProtocolError) as e:
+            print(f'Device details unavailable: {e}', file=sys.stderr)
+            matches = []
+        devices = matches or [{'device': device}]
+    else:
+        devices = list_devices()
     if not devices:
         print('No Samsung USB devices found.')
         return
+    print_device_list(enrich_list_devices(devices), show_security_hint=False)
+    sys.stdout.flush()  # Keep the summary visible before capture/errors on stderr.
     failures = []
     for item in devices:
         address = item['device']
@@ -1256,29 +1491,146 @@ def unlock_all(protocol='auto'):
                             f'{len(candidates)} device(s). All candidates were processed.')
 
 
+def usb_speed_label(speed):
+    try:
+        mbps = float(speed)
+        if mbps > 0:
+            return f'{mbps / 1000:g} Gb/s' if mbps >= 1000 else f'{mbps:g} Mb/s'
+    except (ValueError, TypeError):
+        pass
+    return 'Unknown'
+
+
+def mac_list_storage_info(identity, registry):
+    """Use cached IOMedia properties; never wait for Disk Arbitration/diskutil."""
+    target = mac_usb_node(registry, identity)
+    def collect(node):
+        children = []
+        for child in node.get('IORegistryEntryChildren', []):
+            children.extend(collect(child))
+        name = node.get('BSD Name', '')
+        if not re.fullmatch(r'disk\d+(?:s\d+)*', name):
+            return children
+        return [dict(name='/dev/' + name,
+                     type='disk' if re.fullmatch(r'disk\d+', name) else 'partition',
+                     size_bytes=node.get('Size'),
+                     filesystem=node.get('FilesystemType') or 'unknown',
+                     label=node.get('Volume Name') or node.get('VolumeName') or '',
+                     children=children)]
+    return {'disks': collect(target)}
+
+
+def enrich_list_devices(devices):
+    """Read OS metadata only; never open a SCSI transport or query security."""
+    result = []
+    registry = []
+    registry_error = None
+    if sys.platform == 'darwin' and devices:
+        # One snapshot for every device, instead of serial diskutil requests.
+        try:
+            registry = plist_output(['/usr/sbin/ioreg', '-a', '-l', '-r', '-c', 'IOUSBHostDevice'])
+            if not registry:
+                registry = plist_output(['/usr/sbin/ioreg', '-a', '-l', '-r', '-c', 'IOUSBDevice'])
+        except ProtocolError as e:
+            registry_error = e
+    for device in devices:
+        item = dict(device)
+        item.setdefault('connection', 'Unknown')
+        item['disks'] = []
+        try:
+            if sys.platform == 'darwin':
+                if registry_error is not None:
+                    raise registry_error
+                metadata = mac_list_storage_info(item, registry)
+            else:
+                metadata = linux_storage_info(item['device'], include_mounts=False)
+            def clean(node):
+                return {key: ([clean(child) for child in value] if key == 'children' else value)
+                        for key, value in node.items() if key != 'mountpoints'}
+            item['disks'] = [clean(disk) for disk in metadata['disks']]
+        except (OSError, ProtocolError, ValueError) as e:
+            item['metadata_error'] = str(e)
+        result.append(item)
+    return result
+
+
+def print_device_list(devices, *, show_security_hint=True):
+    """Number candidates without claiming a USB storage interface."""
+    if not devices:
+        print('No Samsung USB devices found.')
+        return
+    def safe(value):
+        return json.dumps(str(value), ensure_ascii=False)[1:-1]
+    rows = []
+    for index, item in enumerate(devices, 1):
+        base = [str(index), safe(item.get('serial') or 'Unknown'),
+                safe(item.get('product') or 'Unknown'), safe(item['device']),
+                safe(item.get('connection') or 'Unknown')]
+        disks = item.get('disks', [])
+        first = True
+        for disk in disks:
+            volumes = []
+            def collect(node):
+                if node.get('label') or node.get('filesystem') not in (None, '', 'unknown'):
+                    volumes.append(node)
+                for child in node.get('children', []):
+                    collect(child)
+            collect(disk)
+            for volume in volumes or [None]:
+                rows.append((base if first else [''] * len(base)) +
+                            [safe(disk['name']), format_size(disk.get('size_bytes')),
+                             safe((volume.get('label') or volume['name']) if volume else '-'),
+                             safe(volume.get('filesystem') or 'Unknown') if volume else '-'])
+                first = False
+        if first:
+            rows.append(base + ['Unknown' if item.get('metadata_error') else '-', '-', '-', '-'])
+    headers = ['#', 'Serial', 'Model', 'Address', 'Connection', 'VisibleDisk', 'VisibleSize', 'Volume', 'Filesystem']
+    widths = [max(len(row[column]) for row in [headers, *rows]) for column in range(len(headers))]
+    for row in [headers, *rows]:
+        print('  '.join(value.ljust(width) for value, width in zip(row, widths)).rstrip())
+    for index, item in enumerate(devices, 1):
+        if item.get('metadata_error'):
+            print(f'  [{index}] Disk metadata unavailable: ' + safe(item['metadata_error']))
+        if item.get('access_error') or item.get('permission_hint'):
+            print(f'  [{index}] ' + safe(item.get('permission_hint') or item['access_error']))
+    if show_security_hint:
+        print('Password protection / lock state: Unknown (not queried by list). Use status --serial SERIAL.')
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('action', choices=('list', 'status', 'unlock'))
     target = p.add_mutually_exclusive_group()
     target.add_argument('--all', action='store_true', help='Unlock all supported Samsung USB drives sequentially; use PSSD_T7_PASSWORD for unattended operation')
+    target.add_argument('--serial', help='Select a drive by its exact USB serial number (recommended; independent of USB address changes)')
     target.add_argument('--device', help='Linux: /dev/sgN or usb:bus:address; macOS: usb:bus:address; omit for all devices in status/list, or interactive selection in unlock')
+    p.add_argument('--json', action='store_true', help='Output list as JSON (list only)')
     p.add_argument('--protocol', choices=('auto', 'legacy', 'tcg'), default='auto')
     a = p.parse_args()
+    if a.json and a.action != 'list':
+        p.error('--json is only valid with list')
     if a.all and a.action != 'unlock':
         p.error('--all is only valid with unlock; list/status already default to all devices')
     if a.action == 'list':
         devices = list_devices()
+        if a.serial:
+            devices = [item for item in devices if item.get('serial') == a.serial]
         if a.device:
             devices = [item for item in devices if item['device'] == a.device]
-        print(json.dumps(devices, ensure_ascii=False, indent=2))
+        devices = enrich_list_devices(devices)
+        if a.json:
+            print(json.dumps(devices, ensure_ascii=False, indent=2))
+        else:
+            print_device_list(devices)
         return
     if a.action == 'status':
-        show_status(a.device, a.protocol)
+        device = resolve_serial(a.serial) if a.serial else a.device
+        show_status(device, a.protocol)
         return
     if a.all:
         unlock_all(a.protocol)
         return
-    device = a.device if a.device else select_device()
+    device = resolve_serial(a.serial) if a.serial else a.device if a.device else select_device(prefer_serial=True)
     inspect_device(device, a.protocol, unlock=True)
 
 
