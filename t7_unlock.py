@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Samsung T5/T7 password unlock for Linux and macOS (T5 EVO excluded) (no third-party Python packages)."""
+"""Samsung T5/T5 EVO/T7 password unlock for Linux and macOS (no third-party Python packages)."""
 import argparse
 import ctypes as C
 import ctypes.util
@@ -370,7 +370,6 @@ class UsbScsi:
                     if desc.vendor != 0x04e8:
                         raise UsbError('The target is not a Samsung USB device.')
                     self.identity = self.usb.identity(dev, desc)
-                    reject_excluded_model(self.identity)
                     self.usb.check(self.usb.open(dev, C.byref(self.handle)), 'Open USB device')
                     config = C.POINTER(Configuration)()
                     self.usb.check(self.usb.get_active_config_descriptor(dev, C.byref(config)), 'Read active configuration')
@@ -983,20 +982,7 @@ def transport_identity(device, transport):
     return transport.identity if device.startswith('usb:') else usb_identity(device)
 
 
-def reject_excluded_model(identity, model=''):
-    """T5 EVO must never reach capture or vendor protocol commands."""
-    try:
-        pid = int(identity.get('idProduct', ''), 16)
-    except ValueError:
-        pid = None
-    names = (identity.get('product', ''), model)
-    if pid in (0x6200, 0x6201) or any(
-            re.search(r'\bt5[\s_-]*evo\b', name, re.IGNORECASE) for name in names):
-        raise ProtocolError('Samsung T5 EVO is explicitly unsupported. No unlock commands were sent.')
-
-
 def select_protocol(identity, requested):
-    reject_excluded_model(identity)
     if requested != 'auto':
         return requested
     try:
@@ -1005,7 +991,7 @@ def select_protocol(identity, requested):
         raise ProtocolError('Cannot read the USB PID; specify --protocol explicitly.') from e
     if pid in (0x4001, 0x4002, 0x61fb, 0x61fc):
         return 'tcg'
-    if pid in (0x61f5, 0x61f6, 0x4003, 0x4004):
+    if pid in (0x61f5, 0x61f6, 0x6200, 0x6201, 0x4003, 0x4004):
         return 'legacy'
     raise ProtocolError(f'Unknown USB PID {pid:04x}; specify --protocol explicitly.')
 
@@ -1014,12 +1000,10 @@ def probe_device(scsi, identity, protocol='auto'):
     """Validate device identity and read protocol status; never submits a password."""
     if identity.get('idVendor', '').lower() != '04e8':
         raise ProtocolError('The target is not a Samsung USB device.')
-    reject_excluded_model(identity)
     inquiry = scsi.command(bytes((0x12, 0, 0, 0, 96, 0)), size=96)
     model = inquiry[8:36].decode('ascii', 'replace').strip()
-    reject_excluded_model(identity, model)
     if len(inquiry) < 36 or 'samsung' not in model.lower() or not re.search(r'\bt[57]\b', model, re.IGNORECASE):
-        raise ProtocolError('SCSI INQUIRY did not identify a supported Samsung T5/T7. Stopping.')
+        raise ProtocolError('SCSI INQUIRY did not identify a supported Samsung T5/T5 EVO/T7. Stopping.')
     selected = select_protocol(identity, protocol)
     info = legacy_info(scsi)[1] if selected == 'legacy' else tcg_info(scsi)
     return dict(identity, model=model, **info)
@@ -1128,8 +1112,6 @@ def inspect_device(device, protocol='auto', *, unlock=False):
     identity = usb_identity(device) if sys.platform == 'linux' and not device.startswith('usb:') else None
     if identity is not None and identity.get('idVendor', '').lower() != '04e8':
         raise ProtocolError('The target is not a Samsung USB device.')
-    if identity is not None:
-        reject_excluded_model(identity)
     scsi = open_transport(device)
     pending = False
     try:
@@ -1467,7 +1449,7 @@ def unlock_all(protocol='auto'):
     candidates, seen = [], set()
     for item in list_devices():
         try:
-            # Batch mode never overrides unknown/excluded model identities.
+            # Batch mode never overrides unknown model identities.
             select_protocol(item, 'auto')
         except (ProtocolError, ValueError):
             continue
@@ -1476,7 +1458,7 @@ def unlock_all(protocol='auto'):
             seen.add(address)
             candidates.append(item)
     if not candidates:
-        raise ProtocolError('No supported Samsung T5/T7 USB devices found.')
+        raise ProtocolError('No supported Samsung T5/T5 EVO/T7 USB devices found.')
     failures = []
     for item in candidates:
         device = item['device']
@@ -1643,3 +1625,5 @@ if __name__ == '__main__':
     except (KeyboardInterrupt, EOFError):
         print('\nCancelled.', file=sys.stderr)
         sys.exit(130)
+
+    
